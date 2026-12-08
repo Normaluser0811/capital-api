@@ -78,7 +78,7 @@ class _FakeOSLib:
     """只留連線、抓 K、LeaveMonitor。資料在泵（tick）時才經回呼送出。"""
 
     def __init__(self, rows=None, rc=None, raise_for=None, drip=(), extra=None,
-                 connected=True, crash_on_type=None):
+                 connected=True, crash_on_type=None, crash_after=0, extra_at_tick=1, pre_extra=None):
         self.rows = rows or {}                  # (target, type) -> list[str]
         self.rc = rc or {}                      # (target, type) -> 非 0 回傳碼
         self.raise_for = raise_for or {}        # (target, type) -> 例外
@@ -86,6 +86,10 @@ class _FakeOSLib:
         self.extra = list(extra or [])          # [(stock_no, line)]，第一次送資料時夾帶
         self.connected = connected
         self.crash_on_type = crash_on_type
+        self.crash_after = crash_after          # 該請求泵過幾次以後才開始拋
+        self.extra_at_tick = extra_at_tick      # extra 在該請求的第幾次泵送出
+        self.pre_extra = list(pre_extra or [])  # 沒有請求在跑時（第一次泵）送出的回呼
+        self._k = 0
         self.calls = []                         # (target, type, start, end, minutes, 時鐘)
         self.event = None
         self.clock = None
@@ -113,7 +117,7 @@ class _FakeOSLib:
             raise self.raise_for[key]
         if key in self.rc:
             return self.rc[key]
-        self._cur, self._sent = key, 0
+        self._cur, self._sent, self._k = key, 0, 0
         return 0
 
     def SKOSQuoteLib_LeaveMonitor(self):  # noqa: N802
@@ -122,24 +126,28 @@ class _FakeOSLib:
 
     def tick(self):
         """泵一次：送出目前請求的資料。"""
+        while self.pre_extra and self._cur is None:
+            stock_no, line = self.pre_extra.pop(0)
+            self.event.OnKLineData(stock_no, line)
         if self._cur is None:
             return
         target, ktype = self._cur
-        if self.crash_on_type is not None and ktype == self.crash_on_type:
+        self._k += 1
+        if (self.crash_on_type is not None and ktype == self.crash_on_type
+                and self._k > self.crash_after):
             raise RuntimeError("tick boom")
         code = target.split(",", 1)[1]
         if self._cur in self.drip:
             self._n += 1
             self.event.OnKLineData(code, f"2026/11/{self._n:02d}, 1, 1, 1, 1, 1")
             return
-        if self._sent:
-            return
-        self._sent = 1
-        for stock_no, line in self.extra:
-            self.event.OnKLineData(stock_no, line)
-        self.extra = []
-        for row in self.rows.get(self._cur, []):
-            self.event.OnKLineData(code, row)
+        if self._k == self.extra_at_tick:
+            for stock_no, line in self.extra:
+                self.event.OnKLineData(stock_no, line)
+            self.extra = []
+        if self._k == 1:
+            for row in self.rows.get(self._cur, []):
+                self.event.OnKLineData(code, row)
 
 
 def _run(monkeypatch, tmp_path, argv, lib, client=None, creds=True, constructed=None):
@@ -293,6 +301,7 @@ BAD_ARGV = [
     (DAY_ARGS + _C + ["--minute-codes", "CBOT,W2703", "CBOT,W2703",
                       "--minute-start", "2026-12-03"], True),
     (DAY_ARGS + _C + _M + ["--minutes", "0"], True),
+    (DAY_ARGS + ["--codes", "CBOT, W2703"], True),                                   # 代碼內有空白
 ]
 
 
@@ -307,6 +316,7 @@ def test_bad_arguments_exit_3_not_2(argv, with_out, tmp_path):
 def test_not_connected_in_20s_exit_3_no_file_and_logout(monkeypatch, tmp_path):
     lib = _FakeOSLib(connected=False)
     client = _FakeClient()
+    (tmp_path / "o.json.part").write_text("{}", encoding="utf-8")   # 舊殘檔：3 的出口要刪掉
     rc, d = _run(monkeypatch, tmp_path, DAY_ARGS + ["--codes", "CBOT,W2703"], lib, client=client)
     assert rc == 3 and d is None and not (tmp_path / "o.json.part").exists()
     assert lib.calls == [] and client.logout_calls == 1 and lib.left == 1
@@ -314,6 +324,7 @@ def test_not_connected_in_20s_exit_3_no_file_and_logout(monkeypatch, tmp_path):
 
 def test_unexpected_error_exit_3_no_file_and_logout(monkeypatch, tmp_path):
     client = _FakeClient()
+    (tmp_path / "o.json.part").write_text("{}", encoding="utf-8")   # 舊殘檔：3 的出口要刪掉
     rc, d = _run(monkeypatch, tmp_path, DAY_ARGS + ["--codes", "CBOT,W2703"],
                  RuntimeError("no com"), client=client)
     assert rc == 3 and d is None and not (tmp_path / "o.json.part").exists()
@@ -381,6 +392,8 @@ def test_minute_phase_exception_keeps_day(monkeypatch, tmp_path):
     assert [(r["kind"], r["code"]) for r in d["requests"][1:]] == [("minute", "CBOT,W2703"),
                                                                     ("minute", "ICEUS,OJF2701")]
     assert d["requests"][0]["lines"] == W_ROWS
+    # 中止＝其後各檔連請求都沒送出（不是逐檔接例外照常往下抓）
+    assert [c[:2] for c in lib.calls] == [("CBOT,W2703", 1), ("CBOT,W2703", 0)]
 
 
 def test_output_replaced_from_part_file(monkeypatch, tmp_path):
@@ -398,3 +411,46 @@ def test_output_replaced_from_part_file(monkeypatch, tmp_path):
     assert rc == 0
     assert replaced == [(Path(str(out) + ".part"), out)]
     assert d is not None and not Path(str(out) + ".part").exists()
+
+
+def test_day_phase_pump_exception_exit_3_removes_part_and_logs_out(monkeypatch, tmp_path):
+    lib = _minute_lib(crash_on_type=1)
+    client = _FakeClient()
+    part = tmp_path / "o.json.part"
+    part.write_text("{}", encoding="utf-8")        # 舊殘檔
+    rc, d = _run(monkeypatch, tmp_path, MINUTE_ARGS, lib, client=client)
+    assert rc == 3 and d is None and not part.exists()
+    assert [c[:2] for c in lib.calls] == [("CBOT,W2703", 1)]
+    assert client.logout_calls == 1 and lib.left == 1
+
+
+def test_abort_keeps_partial_lines_of_the_current_code(monkeypatch, tmp_path):
+    lib = _minute_lib(crash_on_type=0, crash_after=1)   # 第一泵送出列、第二泵才拋
+    argv = DAY_ARGS + ["--codes", "CBOT,W2703", "--minute-codes", "CBOT,W2703", "ICEUS,OJF2701",
+                       "--minute-start", "2026-12-03"]
+    rc, d = _run(monkeypatch, tmp_path, argv, lib)
+    assert rc == 0
+    cur, rest = d["requests"][1:]
+    assert cur["status"] == "error" and cur["error"].startswith("分 K 階段中止：RuntimeError")
+    assert cur["lines"] == MIN_ROWS
+    assert rest["status"] == "error" and rest["lines"] == []
+    assert set(cur) == set(d["requests"][0]) == set(rest)      # 中止的那幾檔與一般請求同形
+
+
+def test_stray_does_not_reset_quiet_timer(monkeypatch, tmp_path):
+    # 正常列在第 1 泵（+0.5s），extra 在第 5 泵（+2.5s）；若 stray 也更新計時，收齊會晚到 +5.5s
+    lib = _FakeOSLib(rows={("CBOT,W2703", 1): W_ROWS, ("SGX,STF2701", 1): W_ROWS},
+                     extra=[("W2612", "x")], extra_at_tick=5)
+    rc, d = _run(monkeypatch, tmp_path, DAY_ARGS + ["--codes", "CBOT,W2703", "SGX,STF2701"], lib)
+    assert rc == 0 and [r["status"] for r in d["requests"]] == ["ok", "ok"]
+    assert 2.0 < lib.calls[1][5] - lib.calls[0][5] <= 3.0
+    assert d["requests"][0]["lines"] == W_ROWS
+    assert d["stray"] == [{"stock_no": "W2612", "line": "x", "during": "CBOT,W2703", "during_kind": "day"}]
+
+
+def test_stray_before_first_request_has_no_during(monkeypatch, tmp_path):
+    lib = _FakeOSLib(rows={("CBOT,W2703", 1): W_ROWS}, pre_extra=[("W2612", "early")])
+    rc, d = _run(monkeypatch, tmp_path, DAY_ARGS + ["--codes", "CBOT,W2703"], lib)
+    assert rc == 0
+    assert d["stray"] == [{"stock_no": "W2612", "line": "early", "during": None, "during_kind": None}]
+    assert d["requests"][0]["lines"] == W_ROWS

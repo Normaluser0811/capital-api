@@ -62,8 +62,8 @@ class _Parser(argparse.ArgumentParser):
 class _State:
     def __init__(self):
         self.want = ""        # 正在要的代碼（不含交易所）
-        self.target = ""      # 正在要的「交易所,代碼」
-        self.kind = "day"
+        self.target: str | None = None   # 正在要的「交易所,代碼」；沒有請求在跑時為 None
+        self.kind: str | None = None
         self.lines: list[str] = []
         self.last: float | None = None
         self.stray: list[dict] = []
@@ -113,7 +113,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
 def _bad_codes(codes: list[str], label: str) -> str | None:
     for c in codes:
         parts = c.split(",")
-        if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+        if len(parts) != 2 or not parts[0] or not parts[1] or any(x != x.strip() for x in parts):
             return f"{label} 需為「交易所,代碼」：{c!r}"
     if len(set(codes)) != len(codes):
         return f"{label} 有重複代碼"
@@ -121,7 +121,7 @@ def _bad_codes(codes: list[str], label: str) -> str | None:
 
 
 def _validate(args: argparse.Namespace) -> str | None:
-    """回錯誤說明；None＝通過。同時把 args.start/end/minute_start 換成 date。"""
+    """回錯誤說明；None＝通過。通過時另外在 args 加 start_d／end_d／minute_start_d（date；原字串欄位不動）。"""
     try:
         start = _date.fromisoformat(args.start)
         end = _date.fromisoformat(args.end)
@@ -154,6 +154,14 @@ def _validate(args: argparse.Namespace) -> str | None:
     return None
 
 
+def _request_dict(kind: str, minutes: int | None, code: str, start: _date, end: _date,
+                  status: str, error: str | None, lines: list[str], rc) -> dict:
+    """requests[] 的唯一建構點（含中止的那幾檔），順便印每檔一行。"""
+    print(f"{kind} {code} rc={rc} rows={len(lines)} status={status}")
+    return {"kind": kind, "minutes": minutes, "code": code, "start": start.isoformat(),
+            "end": end.isoformat(), "status": status, "error": error, "lines": list(lines)}
+
+
 def _collect(os_lib, pump, state: _State, target: str, kind: str, start: _date, end: _date,
              minutes: int | None) -> dict:
     """向群益要一檔 K 線並收齊；minutes 是記進結果的值（日 K 為 None）。"""
@@ -162,9 +170,7 @@ def _collect(os_lib, pump, state: _State, target: str, kind: str, start: _date, 
     rc = None
 
     def req(status: str, error: str | None) -> dict:
-        print(f"{kind} {target} rc={rc} rows={len(state.lines)} status={status}")
-        return {"kind": kind, "minutes": minutes, "code": target, "start": start.isoformat(),
-                "end": end.isoformat(), "status": status, "error": error, "lines": list(state.lines)}
+        return _request_dict(kind, minutes, target, start, end, status, error, state.lines, rc)
 
     t0 = time.time()
     try:
@@ -249,11 +255,9 @@ def _fetch(args: argparse.Namespace, out: Path, part: Path) -> int:
                     msg = f"分 K 階段中止：{type(exc).__name__}: {exc}"
                     print(f"❌ {msg}")
                     for j, rest in enumerate(args.minute_codes[i:]):
-                        requests.append({
-                            "kind": "minute", "minutes": minutes, "code": rest,
-                            "start": args.minute_start_d.isoformat(), "end": args.end_d.isoformat(),
-                            "status": "error", "error": msg,
-                            "lines": list(state.lines) if j == 0 else []})
+                        requests.append(_request_dict(
+                            "minute", minutes, rest, args.minute_start_d, args.end_d, "error", msg,
+                            state.lines if j == 0 else [], None))
                     break
 
         _write_json(part, payload())
